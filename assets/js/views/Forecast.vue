@@ -284,6 +284,7 @@ export default defineComponent({
 		solarNotice(): string {
 			const solar = this.forecast.solar;
 			if (!this.showSolarAdjust || !this.solarAdjusted || !solar) return "";
+			if (solar.hold) return this.$t("forecast.solarNoticeHold");
 			if (solar.nowcast !== undefined && solar.nowcast < (solar.scale || 1) / 2) {
 				return this.$t("forecast.solarNoticeNowcast");
 			}

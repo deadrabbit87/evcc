@@ -152,29 +152,53 @@ func TestPercentileOf(t *testing.T) {
 	})
 }
 
-func TestNowcastScale(t *testing.T) {
+func TestCorrectedScale(t *testing.T) {
 	now := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
 	eod := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
-	scale := nowcastScale(0.7, solarNowcastResult{ratio: 0.1, ok: true}, now)
+	nowcast := solarNowcastResult{ratio: 0.1, ok: true}
 
-	tc := []struct {
-		name  string
-		start time.Time
-		want  float64
-	}{
-		{"current slot", now, 0.1},
-		{"since the full hour", now.Add(-45 * time.Minute), 0.1},
-		{"half way", now.Add(solarNowcastHorizon / 2), 0.4},
-		{"horizon", now.Add(solarNowcastHorizon), 0.7},
-		{"tomorrow", eod.Add(time.Hour), 0.7},
-	}
-	for _, tc := range tc {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.InDelta(t, tc.want, scale(tc.start), 1e-9)
-		})
-	}
+	t.Run("nowcast", func(t *testing.T) {
+		scale := correctedScale(0.7, nowcast, nil, now)
+		for _, tc := range []struct {
+			name  string
+			start time.Time
+			want  float64
+		}{
+			{"current slot", now, 0.1},
+			{"since the full hour", now.Add(-45 * time.Minute), 0.1},
+			{"half way", now.Add(solarNowcastHorizon / 2), 0.4},
+			{"horizon", now.Add(solarNowcastHorizon), 0.7},
+			{"tomorrow", eod.Add(time.Hour), 0.7},
+		} {
+			assert.InDelta(t, tc.want, scale(tc.start), 1e-9, tc.name)
+		}
+	})
 
-	assert.InDelta(t, 0.7, nowcastScale(0.7, solarNowcastResult{}, now)(now), 1e-9, "no nowcast")
+	t.Run("hold", func(t *testing.T) {
+		scale := correctedScale(0.7, solarNowcastResult{}, &solarHold{Ratio: 0.02, Time: now}, now)
+		for _, tc := range []struct {
+			name  string
+			start time.Time
+			want  float64
+		}{
+			{"next morning", now.Add(18 * time.Hour), 0.02},
+			{"end of plateau", now.Add(solarHoldPlateau), 0.02},
+			{"fading", now.Add(solarHoldPlateau + solarHoldFade/2), 0.36},
+			{"faded", now.Add(solarHoldPlateau + solarHoldFade), 0.7},
+		} {
+			assert.InDelta(t, tc.want, scale(tc.start), 1e-9, tc.name)
+		}
+	})
+
+	t.Run("nowcast on top of hold", func(t *testing.T) {
+		hold := &solarHold{Ratio: 0.02, Time: now.Add(-10 * time.Hour)}
+		scale := correctedScale(0.7, solarNowcastResult{ratio: 0.42, ok: true}, hold, now)
+		assert.InDelta(t, 0.42, scale(now), 1e-9)
+		assert.InDelta(t, 0.22, scale(now.Add(solarNowcastHorizon/2)), 1e-9)
+		assert.InDelta(t, 0.02, scale(now.Add(solarNowcastHorizon)), 1e-9)
+	})
+
+	assert.InDelta(t, 0.7, correctedScale(0.7, solarNowcastResult{}, nil, now)(now), 1e-9, "no correction")
 }
 
 func TestScaleSolar(t *testing.T) {
@@ -192,6 +216,63 @@ func TestScaleSolar(t *testing.T) {
 	assert.Equal(t, 1000.0, solar[0].Value, "input unchanged")
 }
 
+func TestSolarDayDone(t *testing.T) {
+	bod := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+
+	// 1kW from 8:00 to 16:00, forecast reaching into the next day
+	var solar api.Rates
+	for i := range 48 {
+		start := bod.Add(time.Duration(i) * time.Hour)
+		var power float64
+		if i >= 8 && i <= 16 {
+			power = 1000
+		}
+		solar = append(solar, api.Rate{Start: start, End: start.Add(time.Hour), Value: power})
+	}
+
+	assert.False(t, solarDayDone(solar, bod.Add(time.Hour)), "night before sunrise")
+	assert.False(t, solarDayDone(solar, bod.Add(9*time.Hour)), "morning")
+	assert.True(t, solarDayDone(solar, bod.Add(18*time.Hour)), "evening")
+	assert.False(t, solarDayDone(solar[:20], bod.Add(23*time.Hour)), "forecast ends today")
+	assert.False(t, solarDayDone(nil, bod.Add(18*time.Hour)), "no forecast")
+}
+
+func TestUpdateSolarHold(t *testing.T) {
+	now := time.Date(2026, 11, 28, 17, 0, 0, 0, time.UTC)
+	site := &Site{log: util.NewLogger("foo")}
+	snow := solarNowcastResult{day: 0.01, dayOk: true}
+
+	// production is as expected, nothing to hold
+	assert.Nil(t, site.updateSolarHold(solarNowcastResult{day: 0.6, dayOk: true}, true, now))
+
+	// a dip while the day is still running does not hold
+	assert.Nil(t, site.updateSolarHold(snow, false, now))
+
+	// completed day with almost no production despite forecast
+	hold := site.updateSolarHold(snow, true, now)
+	require.NotNil(t, hold)
+	assert.Equal(t, 0.01, hold.Ratio)
+
+	// night: no data, the hold stays
+	assert.Equal(t, hold, site.updateSolarHold(solarNowcastResult{}, false, now.Add(10*time.Hour)))
+
+	// next morning, production resumes slowly: not released yet
+	assert.NotNil(t, site.updateSolarHold(solarNowcastResult{ratio: 0.2, raw: 0.2, ok: true}, false, now.Add(17*time.Hour)))
+
+	// modules are clear again, also with a long-term scale capping the ratio below the release
+	assert.Nil(t, site.updateSolarHold(solarNowcastResult{ratio: 0.45, raw: 0.8, ok: true}, false, now.Add(18*time.Hour)))
+
+	// a completed day with production ends the hold, a running one does not
+	site.updateSolarHold(snow, true, now)
+	thaw := solarNowcastResult{day: 0.3, dayOk: true}
+	assert.NotNil(t, site.updateSolarHold(thaw, false, now.Add(20*time.Hour)))
+	assert.Nil(t, site.updateSolarHold(thaw, true, now.Add(24*time.Hour)))
+
+	// expires without new observation
+	site.updateSolarHold(snow, true, now)
+	assert.Nil(t, site.updateSolarHold(solarNowcastResult{}, false, now.Add(solarHoldPlateau+solarHoldFade+time.Minute)))
+}
+
 func TestSolarNowcastFromSeries(t *testing.T) {
 	from := time.Date(2026, 11, 28, 13, 0, 0, 0, time.UTC)
 	slots := func(n int, start time.Time, energy float64) []metrics.Slot {
@@ -207,34 +288,36 @@ func TestSolarNowcastFromSeries(t *testing.T) {
 	}
 
 	t.Run("all meters complete", func(t *testing.T) {
-		res := solarNowcastFromSeries([]metrics.Series{pv("A", 4, 0.1), pv("B", 4, 0.1), fcst}, 2, 1)
+		res := solarNowcastFromSeries([]metrics.Series{pv("A", 4, 0.1), pv("B", 4, 0.1), fcst}, 2, from, 1)
 		require.True(t, res.ok)
 		assert.InDelta(t, 0.2, res.ratio, 1e-9)
 	})
 
 	t.Run("meter reports zero", func(t *testing.T) {
-		res := solarNowcastFromSeries([]metrics.Series{pv("A", 4, 0.1), pv("B", 4, 0), fcst}, 2, 1)
+		res := solarNowcastFromSeries([]metrics.Series{pv("A", 4, 0.1), pv("B", 4, 0), fcst}, 2, from, 1)
 		require.True(t, res.ok)
 		assert.InDelta(t, 0.1, res.ratio, 1e-9)
 	})
 
 	t.Run("meter without rows", func(t *testing.T) {
-		res := solarNowcastFromSeries([]metrics.Series{pv("A", 4, 0.1), fcst}, 2, 1)
+		res := solarNowcastFromSeries([]metrics.Series{pv("A", 4, 0.1), fcst}, 2, from, 1)
 		assert.False(t, res.ok)
+		assert.False(t, res.dayOk)
 	})
 
 	t.Run("meter with a gap", func(t *testing.T) {
-		res := solarNowcastFromSeries([]metrics.Series{pv("A", 4, 0.1), pv("B", 3, 0.1), fcst}, 2, 1)
+		res := solarNowcastFromSeries([]metrics.Series{pv("A", 4, 0.1), pv("B", 3, 0.1), fcst}, 2, from, 1)
 		assert.False(t, res.ok)
 	})
 
-	t.Run("forecast incomplete", func(t *testing.T) {
-		short := metrics.Series{Group: metrics.Forecast, Data: slots(3, from, 1)}
-		assert.False(t, solarNowcastFromSeries([]metrics.Series{pv("A", 4, 0.1), short}, 1, 1).ok)
+	t.Run("day mostly without meter data", func(t *testing.T) {
+		long := metrics.Series{Group: metrics.Forecast, Data: slots(12, from, 1)}
+		res := solarNowcastFromSeries([]metrics.Series{pv("A", 4, 0), long}, 1, from, 1)
+		assert.False(t, res.dayOk)
 	})
 
 	t.Run("no pv meter", func(t *testing.T) {
-		assert.False(t, solarNowcastFromSeries([]metrics.Series{fcst}, 0, 1).ok)
+		assert.False(t, solarNowcastFromSeries([]metrics.Series{fcst}, 0, from, 1).ok)
 	})
 }
 
@@ -267,6 +350,28 @@ func TestQuerySolarNowcastSharedTitle(t *testing.T) {
 	res := site.querySolarNowcast(now)
 	require.True(t, res.ok)
 	assert.InDelta(t, 0.5, res.ratio, 1e-9)
+}
+
+func TestSolarNowcastWithoutCurtailed(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 5, 0, 0, time.Local)
+	res := solarNowcastResult{ok: true, dayOk: true}
+
+	tc := []struct {
+		name      string
+		curtailed time.Time
+		ok, dayOk bool
+	}{
+		{"within the compared hour", now.Add(-time.Hour), false, false},
+		{"earlier today", now.Add(-3 * time.Hour), true, false},
+		{"yesterday", now.AddDate(0, 0, -1), true, true},
+	}
+	for _, tc := range tc {
+		t.Run(tc.name, func(t *testing.T) {
+			got := res.withoutCurtailed(tc.curtailed, now)
+			assert.Equal(t, tc.ok, got.ok)
+			assert.Equal(t, tc.dayOk, got.dayOk)
+		})
+	}
 }
 
 func TestSolarCurtailmentExportLimit(t *testing.T) {
