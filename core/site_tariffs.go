@@ -634,12 +634,8 @@ func (site *Site) querySolarScale(bod time.Time) (float64, error) {
 	today := bod.Format("2006-01-02")
 	ratios := make([]float64, 0, len(fcst))
 	for day, f := range fcst {
-		// skip today (partial) and dark days where the ratio is noise. The threshold
-		// applies to production as well: a near-zero yield against a healthy forecast
-		// is a fault (snow, soiling, inverter or metering outage), not a bias that
-		// should be projected onto the next solarScaleWindow days.
-		if p := pv[day]; day != today && f > solarScaleMinEnergy && p > solarScaleMinEnergy {
-			ratios = append(ratios, p/f)
+		if r, ok := solarScaleRatio(pv[day], f); ok && day != today {
+			ratios = append(ratios, r)
 		}
 	}
 
@@ -649,6 +645,18 @@ func (site *Site) querySolarScale(bod time.Time) (float64, error) {
 	}
 	site.log.DEBUG.Printf("solar scale P%.0f over %d days = %.3f", solarScalePercentile*100, len(ratios), scale)
 	return scale, nil
+}
+
+// solarScaleRatio is the produced/forecasted ratio of a day if it counts for the long-term
+// scale. Dark days are noise. A day without production against a healthy forecast is a
+// fault (snow, inverter or metering outage), not a bias that should be projected onto
+// the next solarScaleWindow days. The absolute minimum alone misses it on large systems.
+func solarScaleRatio(produced, forecasted float64) (float64, bool) {
+	if forecasted <= solarScaleMinEnergy || produced <= solarScaleMinEnergy {
+		return 0, false
+	}
+	r := produced / forecasted
+	return r, r >= solarHoldRatio
 }
 
 // percentileOf returns the p-th percentile (0..1) of values by nearest-rank on the

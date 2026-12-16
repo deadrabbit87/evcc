@@ -392,6 +392,28 @@ func TestSolarCurtailmentExportLimit(t *testing.T) {
 	}
 }
 
+func TestSolarScaleRatio(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		pv, fcst float64
+		ok       bool
+	}{
+		{"normal day", 20, 30, true},
+		{"dark day", 0.4, 2, false},
+		{"no production", 0.3, 30, false},
+		{"snow on a large system", 1.2, 30, false},
+		{"partly covered", 6, 30, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, ok := solarScaleRatio(tc.pv, tc.fcst)
+			assert.Equal(t, tc.ok, ok)
+			if ok {
+				assert.InDelta(t, tc.pv/tc.fcst, r, 1e-9)
+			}
+		})
+	}
+}
+
 func TestNowcastRatio(t *testing.T) {
 	tc := []struct {
 		name            string
